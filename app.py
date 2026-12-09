@@ -1,263 +1,164 @@
+"""Family Tree: initial Streamlit app backed by Supabase."""
+from datetime import date
+
+import pandas as pd
 import streamlit as st
 from supabase import create_client
-from datetime import date
-import pandas as pd
 
-# ==========================================
-# PAGE CONFIGURATION
-# ==========================================
-
-st.set_page_config(
-    page_title="Family Tree",
-    page_icon="🌳",
-    layout="wide"
-)
-
-# ==========================================
-# SUPABASE CONNECTION
-# ==========================================
-
-@st.cache_resource
-def init_supabase():
-    return create_client(
-        st.secrets["SUPABASE_URL"],
-        st.secrets["SUPABASE_KEY"]
-    )
+st.set_page_config(page_title="Family Tree", page_icon="🌳", layout="wide")
 
 
 def get_supabase():
-    # Each Streamlit session gets its own client.
-    # This prevents authentication sessions being
-    # shared between different users.
-    if "supabase" not in st.session_state:
-        st.session_state.supabase = create_client(
-            st.secrets["SUPABASE_URL"],
-            st.secrets["SUPABASE_KEY"]
+    # Never cache an authenticated client globally across users.
+    if "supabase_client" not in st.session_state:
+        st.session_state.supabase_client = create_client(
+            st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"]
         )
-
-    return st.session_state.supabase
+    return st.session_state.supabase_client
 
 
 supabase = get_supabase()
 
 
-# ==========================================
-# AUTHENTICATION
-# ==========================================
+def is_authenticated():
+    try:
+        response = supabase.auth.get_user()
+        return response.user is not None
+    except Exception:
+        return False
+
 
 def login():
-
     st.title("🌳 Family Tree")
-    st.subheader("Login")
-
+    st.subheader("Sign in")
     with st.form("login_form"):
-
         email = st.text_input("Email")
-        password = st.text_input(
-            "Password",
-            type="password"
-        )
-
-        submitted = st.form_submit_button("Login")
-
-        if submitted:
-
-            try:
-                response = supabase.auth.sign_in_with_password({
-                    "email": email,
-                    "password": password
-                })
-
-                if response.user:
-                    st.session_state.logged_in = True
-                    st.rerun()
-
-            except Exception as e:
-                st.error(f"Login failed: {e}")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign in")
+    if submitted:
+        if not email.strip() or not password:
+            st.error("Enter your email and password.")
+            return
+        try:
+            response = supabase.auth.sign_in_with_password(
+                {"email": email.strip(), "password": password}
+            )
+            if response.user:
+                st.rerun()
+            else:
+                st.error("Sign in was unsuccessful.")
+        except Exception as exc:
+            st.error(f"Sign in failed: {exc}")
 
 
 def logout():
+    try:
+        supabase.auth.sign_out()
+    except Exception as exc:
+        st.warning(f"Sign-out request failed: {exc}")
+    finally:
+        st.session_state.pop("supabase_client", None)
+        st.rerun()
 
-    supabase.auth.sign_out()
-
-    st.session_state.logged_in = False
-    st.rerun()
-
-
-# ==========================================
-# ADD PERSON
-# ==========================================
 
 def add_person():
-
     st.header("➕ Add a person")
-
-    with st.form("add_person_form"):
-
-        col1, col2 = st.columns(2)
-
-        with col1:
+    with st.form("add_person_form", clear_on_submit=True):
+        left, right = st.columns(2)
+        with left:
             first_name = st.text_input("First name *")
             last_name = st.text_input("Last name *")
             dob = st.date_input(
-                "Date of birth *",
-                value=None,
-                min_value=date(1500, 1, 1),
-                max_value=date.today(),
-                format="DD/MM/YYYY"
+                "Date of birth *", value=None,
+                min_value=date(1500, 1, 1), max_value=date.today(),
+                format="DD/MM/YYYY",
             )
-
-        with col2:
+        with right:
             dod = st.date_input(
-                "Date of death",
-                value=None,
-                min_value=date(1500, 1, 1),
-                max_value=date.today(),
-                format="DD/MM/YYYY"
+                "Date of death", value=None,
+                min_value=date(1500, 1, 1), max_value=date.today(),
+                format="DD/MM/YYYY",
             )
-
-            sex = st.selectbox(
-                "Sex",
-                ["Unknown", "Male", "Female", "Other"]
-            )
-
+            sex = st.selectbox("Sex", ["Unknown", "Male", "Female", "Other"])
             notes = st.text_area("Notes")
+        submitted = st.form_submit_button("Save person", type="primary")
 
-        submitted = st.form_submit_button(
-            "Save person",
-            type="primary"
-        )
+    if not submitted:
+        return
+    if not first_name.strip() or not last_name.strip():
+        st.error("First name and last name are required.")
+        return
+    if dob is None:
+        st.error("Date of birth is required.")
+        return
+    if dod is not None and dod < dob:
+        st.error("Date of death cannot be before date of birth.")
+        return
 
-        if submitted:
+    record = {
+        "first_name": first_name.strip(),
+        "last_name": last_name.strip(),
+        "date_of_birth": dob.isoformat(),
+        "date_of_death": dod.isoformat() if dod else None,
+        "sex": sex,
+        "notes": notes.strip() or None,
+    }
+    try:
+        result = supabase.table("people").insert(record).execute()
+        if result.data:
+            st.success(f"{record['first_name']} {record['last_name']} added successfully!")
+        else:
+            st.warning("No record was returned. Check the people table in Supabase.")
+    except Exception as exc:
+        st.error(f"Could not save person: {exc}")
 
-            if not first_name.strip():
-                st.error("First name is required.")
-                return
-
-            if not last_name.strip():
-                st.error("Last name is required.")
-                return
-
-            if dob is None:
-                st.error("Date of birth is required.")
-                return
-
-            if dod is not None and dod < dob:
-                st.error(
-                    "Date of death cannot be before date of birth."
-                )
-                return
-
-            person = {
-                "first_name": first_name.strip(),
-                "last_name": last_name.strip(),
-                "date_of_birth": dob.isoformat(),
-                "date_of_death": (
-                    dod.isoformat() if dod else None
-                ),
-                "sex": sex,
-                "notes": notes.strip() or None
-            }
-
-            try:
-
-                response = (
-                    supabase.table("people")
-                    .insert(person)
-                    .execute()
-                )
-
-                if response.data:
-                    st.success(
-                        f"{first_name} {last_name} added successfully!"
-                    )
-
-            except Exception as e:
-                st.error(f"Could not save person: {e}")
-
-
-# ==========================================
-# VIEW PEOPLE
-# ==========================================
 
 def view_people():
-
     st.header("👥 People")
-
+    st.caption("Initial view displays up to 1,000 records. Pagination will be added later.")
     try:
-
         response = (
             supabase.table("people")
-            .select("*")
+            .select("person_id,first_name,last_name,date_of_birth,date_of_death,sex")
             .order("last_name")
+            .limit(1000)
             .execute()
         )
-
         if not response.data:
             st.info("No people have been added yet.")
             return
-
         df = pd.DataFrame(response.data)
-
-        search = st.text_input(
-            "Search by name",
-            placeholder="Enter a first or last name"
-        )
-
-        if search:
-
+        search = st.text_input("Search by name")
+        if search.strip():
+            query = search.strip()
             mask = (
-                df["first_name"]
-                .str.contains(search, case=False, regex=False, na=False)
-                |
-                df["last_name"]
-                .str.contains(search, case=False, regex=False, na=False)
+                df["first_name"].str.contains(query, case=False, regex=False, na=False)
+                | df["last_name"].str.contains(query, case=False, regex=False, na=False)
             )
-
-            df = df[mask]
-
-        display_columns = [
-            "first_name",
-            "last_name",
-            "date_of_birth",
-            "date_of_death",
-            "sex"
-        ]
-
+            df = df.loc[mask]
         st.dataframe(
-            df[display_columns],
+            df[["first_name", "last_name", "date_of_birth", "date_of_death", "sex"]],
             use_container_width=True,
-            hide_index=True
+            hide_index=True,
         )
+    except Exception as exc:
+        st.error(f"Could not load people: {exc}")
 
-    except Exception as e:
-        st.error(f"Could not load people: {e}")
-
-
-# ==========================================
-# MAIN APPLICATION
-# ==========================================
 
 def main():
-
-    if not st.session_state.get("logged_in", False):
+    if not is_authenticated():
         login()
         return
-
     st.sidebar.title("🌳 Family Tree")
-
-    page = st.sidebar.radio(
-        "Navigation",
-        ["People", "Add person"]
-    )
-
+    page = st.sidebar.radio("Navigation", ["People", "Add person"])
     st.sidebar.divider()
-
-    if st.sidebar.button("Logout"):
+    if st.sidebar.button("Sign out"):
         logout()
-
     if page == "People":
         view_people()
+    else:
+        add_person()
 
-    elif page == "Add person":
-        add_person
+
+if __name__ == "__main__":
+    main()
