@@ -5,6 +5,8 @@
 # Data
 
 data/
+.streamlit/
+.streamlit/secrets.toml
 
 # Results
 
