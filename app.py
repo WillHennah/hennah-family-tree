@@ -1,9 +1,10 @@
-"""Family Tree v2.3.1: Streamlit + Supabase. Run: streamlit run app.py"""
+"""Family Tree v2.4.4: Streamlit + Supabase. Run: streamlit run app.py"""
 from datetime import date
 from io import BytesIO
 import json
 
 import pandas as pd
+from graphviz import Digraph
 import streamlit as st
 from supabase import create_client
 
@@ -284,7 +285,7 @@ def people_page(persons):
             display_df[col] = display_df[col].apply(lambda v: format_date(v, "") if v else "")
         st.dataframe(display_df[["first_name", "middle_names", "last_name", "date_of_birth",
             "place_of_birth", "birth_region", "birth_country_code", "date_of_death"]],
-            hide_index=True, use_container_width=True)
+            hide_index=True, width='stretch')
     else:
         st.info("No matching people.")
     st.caption("Initial view includes up to 1,000 people.")
@@ -557,7 +558,7 @@ def residences_page(persons, country_list):
                 Country=country_names.get(r.get("country_code"), ""),
                 From=format_date(r.get("start_date"), ""),
                 To=format_date(r.get("end_date"), ""), Notes=r.get("notes"))
-                for r in existing]), hide_index=True, use_container_width=True)
+                for r in existing]), hide_index=True, width='stretch')
     except Exception as exc:
         st.error(f"Could not load residences: {exc}")
 
@@ -623,7 +624,7 @@ def home_page(persons):
                                               for term in terms)]
         if matches:
             for person in matches[:20]:
-                if st.button(label(person), key="search_"+person["person_id"], use_container_width=True):
+                if st.button(label(person), key="search_"+person["person_id"], width='stretch'):
                     navigate("Profile", person["person_id"])
             if len(matches) > 20:
                 st.caption("Showing the first 20 matches. Refine your search to narrow the list.")
@@ -632,13 +633,13 @@ def home_page(persons):
     st.divider()
     a, b, c = st.columns(3)
     with a:
-        if st.button("➕ Add someone", use_container_width=True, type="primary"):
+        if st.button("➕ Add someone", width='stretch', type="primary"):
             navigate("Add person")
     with b:
-        if st.button("✏️ Add information", use_container_width=True):
+        if st.button("✏️ Add information", width='stretch'):
             navigate("Edit person")
     with c:
-        if st.button("📖 Share a memory", use_container_width=True):
+        if st.button("📖 Share a memory", width='stretch'):
             navigate("Stories")
     st.divider()
     try:
@@ -655,6 +656,146 @@ def home_page(persons):
     st.info("Have a correction or a family memory to share? Every contribution helps build a richer family history.")
 
 
+
+def pedigree_chart(persons, focus_id, parent_links, partnerships):
+    """A compact pedigree using recorded parent sets and invisible family junctions.
+
+    Every parent-child link is explicit. Marriage does not imply parenthood.
+    Junctions connect siblings sharing an identical recorded parent set.
+    """
+    by_id = {p["person_id"]: p for p in persons}
+    parents_of, children_of = {}, {}
+    for link in parent_links:
+        a, b = link["parent_id"], link["child_id"]
+        if a in by_id and b in by_id:
+            parents_of.setdefault(b, []).append(link)
+            children_of.setdefault(a, []).append(link)
+
+    ancestor_ids, frontier = set(), {focus_id}
+    for _ in range(2):
+        frontier = {r["parent_id"] for child in frontier for r in parents_of.get(child, [])}
+        ancestor_ids.update(frontier)
+
+    direct_parents = {r["parent_id"] for r in parents_of.get(focus_id, [])}
+    siblings = {r["child_id"] for parent in direct_parents for r in children_of.get(parent, [])}
+    siblings.discard(focus_id)
+    children = {r["child_id"] for r in children_of.get(focus_id, [])}
+    partners = set()
+    for r in partnerships:
+        a, b = r["person1_id"], r["person2_id"]
+        if a == focus_id and b in by_id:
+            partners.add(b)
+        if b == focus_id and a in by_id:
+            partners.add(a)
+
+    visible = (ancestor_ids | direct_parents | siblings | children | partners | {focus_id}) & by_id.keys()
+    # Show other explicitly recorded parents of the selected person's children.
+    for child in children:
+        visible.update(r["parent_id"] for r in parents_of.get(child, []) if r["parent_id"] in by_id)
+
+    def order(person_id):
+        person = by_id[person_id]
+        return (person.get("date_of_birth") or "9999-12-31",
+                (person.get("last_name") or "").casefold(),
+                (person.get("first_name") or "").casefold(), person_id)
+
+    # Unique DOT graph identity for each focal person. The figure is recreated
+    # on each rerun rather than cached across profiles.
+    dot = Digraph(name="pedigree_" + focus_id.replace("-", "_"))
+    dot.attr(rankdir="TB", bgcolor="transparent", nodesep="0.36", ranksep="0.75",
+             pad="0.25", splines="ortho", newrank="true", outputorder="edgesfirst")
+    dot.attr("node", shape="box", style="rounded,filled", fontname="Arial",
+             fontsize="10", margin="0.14,0.10", fillcolor="#F8FAFC",
+             color="#CBD5E1", fontcolor="#475569")
+    dot.attr("edge", arrowhead="none", color="#64748B", penwidth="1.4")
+
+    for person_id in sorted(visible, key=order):
+        person = by_id[person_id]
+        name = " ".join(filter(None, [person.get("first_name"), person.get("last_name")]))
+        born = (person.get("date_of_birth") or "")[:4] or "?"
+        died = (person.get("date_of_death") or "")[:4]
+        years = f"{born}-{died}" if died else f"b. {born}"
+        style = {}
+        if person_id == focus_id:
+            style = dict(fillcolor="#DBEAFE", color="#1D4ED8", fontcolor="#1E3A8A", penwidth="2.5")
+        elif person_id in direct_parents | children | partners:
+            style = dict(fillcolor="#EFF6FF", color="#64748B")
+        dot.node("p_" + person_id, f"{name}\n{years}", **style)
+
+    # Group children by their exact recorded parent set. A common junction
+    # creates a sibling branch, without inventing an unrecorded second parent.
+    families = {}
+    for child in sorted(visible, key=order):
+        known_parents = tuple(sorted({r["parent_id"] for r in parents_of.get(child, [])
+                                      if r["parent_id"] in visible}))
+        if known_parents:
+            families.setdefault(known_parents, []).append(child)
+
+    for number, (parent_ids, family_children) in enumerate(families.items()):
+        junction = f"family_{number}_{focus_id.replace('-', '_')}"
+        dot.node(junction, label="", shape="point", width="0.035", height="0.035",
+                 style="filled", fillcolor="#64748B", color="#64748B")
+        for parent in parent_ids:
+            relevant = [r for child in family_children for r in parents_of.get(child, [])
+                        if r["parent_id"] == parent]
+            uncertain = any(r.get("confidence") in ("Probable", "Possible") for r in relevant)
+            dot.edge("p_" + parent, junction,
+                     style="dashed" if uncertain else "solid",
+                     color="#94A3B8" if uncertain else "#64748B")
+        for child in sorted(family_children, key=order):
+            relevant = [r for r in parents_of.get(child, []) if r["parent_id"] in parent_ids]
+            uncertain = any(r.get("confidence") in ("Probable", "Possible") for r in relevant)
+            dot.edge(junction, "p_" + child,
+                     style="dashed" if uncertain else "solid",
+                     color="#94A3B8" if uncertain else "#64748B")
+
+    # Partners are connected horizontally where possible. Multiple partnerships
+    # are independent; no child is assigned to a partnership automatically.
+    seen_partners = set()
+    for r in partnerships:
+        a, b = r["person1_id"], r["person2_id"]
+        pair = tuple(sorted((a, b)))
+        if focus_id not in pair or a not in visible or b not in visible or pair in seen_partners:
+            continue
+        seen_partners.add(pair)
+        dot.edge("p_" + a, "p_" + b, dir="none", constraint="false",
+                 color="#B7791F", penwidth="1.6",
+                 style="dashed" if r.get("confidence") in ("Probable", "Possible") else "solid")
+
+    # Rank constraints and invisible edges encourage chronological siblings.
+    for group in (siblings | {focus_id}, children):
+        ordered = sorted(group & visible, key=order)
+        if len(ordered) > 1:
+            with dot.subgraph() as rank:
+                rank.attr(rank="same")
+                for person_id in ordered:
+                    rank.node("p_" + person_id)
+                for left, right in zip(ordered, ordered[1:]):
+                    rank.edge("p_" + left, "p_" + right, style="invis", weight="100")
+
+    # Render a fresh PNG for each focal person. Unlike SVG, PNG bytes are
+    # directly supported by st.image and do not need HTML rendering.
+    try:
+        png = dot.pipe(format="png")
+    except Exception as exc:
+        st.error("Pedigree PNG could not be generated. Check that Graphviz 'dot' is installed.")
+        st.caption(str(exc))
+        return
+    with st.container(key="pedigree_png_" + focus_id):
+        st.image(png, width='stretch',
+                 alt="Family pedigree centered on " + label(by_id[focus_id]))
+    st.caption("Blue: selected person · Pale blue: immediate family · Grey: wider family. "
+               "Parent-child branches come only from recorded links. Gold: partnership. "
+               "Dashed branches: uncertain relationships. Layout is approximate.")
+    other_ids = sorted(visible - {focus_id}, key=order)
+    if other_ids:
+        selected = st.selectbox("Explore another person shown above", [None] + other_ids,
+                                format_func=lambda x: label(by_id[x]) if x else "Select a relative",
+                                key="pedigree_jump_" + focus_id)
+        if selected and st.button("Open selected profile", key="pedigree_go_" + focus_id):
+            navigate("Profile", selected)
+
+
 def profile_page(persons, pid):
     by_id = {p["person_id"]: p for p in persons}
     p = by_id.get(pid)
@@ -668,8 +809,15 @@ def profile_page(persons, pid):
     st.title(" ".join(filter(None, [p.get("first_name"), p.get("middle_names"), p.get("last_name")])))
     st.caption(f"Born: {format_date(p.get('date_of_birth'))} · Died: {format_date(p.get('date_of_death'), 'Not recorded')}")
     st.caption("This page can be shared with another approved family member using the browser URL. Sign-in is required.")
-    st.subheader("🌳 Family connections")
-    st.caption("A clickable list of immediate family connections. An interactive pedigree is planned for a later version.")
+    st.subheader("🌳 Family pedigree")
+    try:
+        pc = rows("parent_child")
+        partnerships = rows("partnerships")
+        pedigree_chart(persons, pid, pc, partnerships)
+    except Exception as exc:
+        st.error(f"Could not display pedigree: {exc}")
+    st.subheader("Family connections")
+    st.caption("Select a relative below to navigate to their profile.")
     try:
         pc = rows("parent_child")
         partnerships = rows("partnerships")
@@ -740,11 +888,11 @@ def profile_page(persons, pid):
     st.divider()
     a, b = st.columns(2)
     with a:
-        if st.button("✏️ Edit personal information", use_container_width=True):
+        if st.button("✏️ Edit personal information", width='stretch'):
             st.session_state.edit_pid = pid
             navigate("Edit person")
     with b:
-        if st.button("📖 Add a story", use_container_width=True):
+        if st.button("📖 Add a story", width='stretch'):
             st.session_state.story_main = pid
             navigate("Stories")
 
@@ -761,9 +909,12 @@ def main():
         return
     pages = ["Home", "Profile", "Add person", "Edit person", "Relationships", "Stories", "Residences", "Export", "People"]
     requested = st.query_params.get("person")
-    if requested and requested != st.session_state.get("last_profile_param"):
-        st.session_state.profile_id = requested
-        st.session_state.pending_page = "Profile"
+    if requested:
+        if requested != st.session_state.get("profile_id"):
+            st.session_state.profile_id = requested
+            st.session_state.pending_page = "Profile"
+        elif st.session_state.get("nav_widget") not in ("Profile", None) and "pending_page" not in st.session_state:
+            st.session_state.pending_page = "Profile"
     st.session_state.last_profile_param = requested
     if "pending_page" in st.session_state:
         st.session_state.nav_widget = st.session_state.pop("pending_page")
