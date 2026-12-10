@@ -1,4 +1,4 @@
-"""Family Tree v2.2: Streamlit + Supabase. Run: streamlit run app.py"""
+"""Family Tree v2.3.1: Streamlit + Supabase. Run: streamlit run app.py"""
 from datetime import date
 from io import BytesIO
 import json
@@ -35,9 +35,21 @@ def countries():
     return sorted(rows("countries", "country_code,country_name", 300), key=lambda c: c["country_name"])
 
 
+def format_date(value, missing="Unknown"):
+    """Format a stored ISO date for display; never change the stored value."""
+    if not value:
+        return missing
+    try:
+        if isinstance(value, date):
+            return value.strftime("%d-%m-%Y")
+        return date.fromisoformat(str(value)).strftime("%d-%m-%Y")
+    except (ValueError, TypeError):
+        return str(value)
+
+
 def label(p):
     name = " ".join(filter(None, [p.get("first_name"), p.get("middle_names"), p.get("last_name")]))
-    return f"{name} ({p.get('date_of_birth') or '?'})" + (f" · {p['place_of_birth']}" if p.get("place_of_birth") else "")
+    return f"{name} ({format_date(p.get('date_of_birth'), '?')})" + (f" · {p['place_of_birth']}" if p.get("place_of_birth") else "")
 
 
 def select_person(title, persons, key, excluded=None, default=None):
@@ -165,7 +177,6 @@ def would_cycle(parent, child, edges, ignore=None):
 
 
 def new_family_links(persons, prefix):
-    """Collect links to people already in the database, before the new UUID exists."""
     st.subheader("Family relationships (optional)")
     st.caption("Only existing people can be selected. Add further connections later on Relationships.")
     a, b = st.columns(2)
@@ -219,7 +230,6 @@ def add_person(persons, country_list):
     except Exception as exc:
         st.error(f"Could not create person: {exc}")
         return
-    # Relationship writes follow person creation. Report partial success explicitly.
     failures = []
     for parent in [links["mother"], links["father"]]:
         if parent:
@@ -269,9 +279,12 @@ def people_page(persons):
     q = st.text_input("Search people").casefold().strip()
     found = [p for p in persons if q in label(p).casefold()]
     if found:
-        st.dataframe(pd.DataFrame(found)[["first_name", "middle_names", "last_name", "date_of_birth",
+        display_df = pd.DataFrame(found).copy()
+        for col in ("date_of_birth", "date_of_death"):
+            display_df[col] = display_df[col].apply(lambda v: format_date(v, "") if v else "")
+        st.dataframe(display_df[["first_name", "middle_names", "last_name", "date_of_birth",
             "place_of_birth", "birth_region", "birth_country_code", "date_of_death"]],
-            hide_index=True, width='stretch')
+            hide_index=True, use_container_width=True)
     else:
         st.info("No matching people.")
     st.caption("Initial view includes up to 1,000 people.")
@@ -399,7 +412,7 @@ def partnership_editor(persons, country_list):
     rid = st.selectbox("Partnership to edit", [None] + list(mapping),
         format_func=lambda x: "Select a partnership" if x is None else
         f"{labels.get(mapping[x]['person1_id'], '?')} + {labels.get(mapping[x]['person2_id'], '?')}"
-        f" · {mapping[x].get('start_date') or 'date unknown'}", key="edit_partnership_id")
+        f" · {format_date(mapping[x].get('start_date'), 'date unknown')}", key="edit_partnership_id")
     if rid is None:
         return
     with st.form("edit_partnership_"+rid):
@@ -482,7 +495,6 @@ def stories_page(persons):
             with st.expander(f"{item.get('title') or 'Untitled story'} · {', '.join(sorted(names.get(pid, '?') for pid in involved))}"):
                 st.write(item["story"])
                 st.caption("Main person: " + names.get(item["person_id"], "Unknown"))
-                # No UPDATE policy on stories in current schema. Edit associations only.
                 others = st.multiselect("Additional people", [p["person_id"] for p in persons if p["person_id"] != item["person_id"]],
                     default=sorted(involved - {item["person_id"]}), format_func=lambda x: names[x], key="edit_story_"+sid)
                 if st.button("Save people associated with story", key="save_story_"+sid):
@@ -543,8 +555,9 @@ def residences_page(persons, country_list):
             st.dataframe(pd.DataFrame([dict(Person=names.get(r["person_id"], "?"),
                 Place=r.get("place_name"), Region=r.get("region"),
                 Country=country_names.get(r.get("country_code"), ""),
-                From=r.get("start_date"), To=r.get("end_date"), Notes=r.get("notes"))
-                for r in existing]), hide_index=True, width='stretch')
+                From=format_date(r.get("start_date"), ""),
+                To=format_date(r.get("end_date"), ""), Notes=r.get("notes"))
+                for r in existing]), hide_index=True, use_container_width=True)
     except Exception as exc:
         st.error(f"Could not load residences: {exc}")
 
@@ -571,12 +584,193 @@ def export_page():
         st.error(f"Could not prepare exports: {exc}")
 
 
+def navigate(page, person_id=None):
+    """Navigate within Streamlit and keep shareable profile URLs in sync."""
+    st.session_state.pending_page = page
+    if page == "Profile" and person_id:
+        st.query_params["person"] = person_id
+        st.session_state.profile_id = person_id
+    else:
+        st.query_params.clear()
+        st.session_state.pop("profile_id", None)
+    st.rerun()
+
+
+def country_summary(persons):
+    """Countries associated with recorded life events, not citizenship."""
+    codes = set()
+    for p in persons:
+        for field in ("birth_country_code", "death_country_code", "burial_country_code"):
+            if p.get(field):
+                codes.add(p[field])
+    for table, field in (("residences", "country_code"), ("partnerships", "start_country_code")):
+        for row in rows(table, field):
+            if row.get(field):
+                codes.add(row[field])
+    return codes
+
+
+def home_page(persons):
+    st.title("🌳 Our Family History")
+    st.write("Discover the people, connections and memories that make up our family story. "
+             "Search for a relative or share what you know to help preserve our history for future generations.")
+    st.subheader("🔎 Find a family member")
+    search = st.text_input("Search by name, birth date or birthplace", placeholder="e.g. Hennah, Burgess, 1920…", key="home_search")
+    if search.strip():
+        terms = search.casefold().split()
+        # Match the human-readable date and the stored ISO date, so older searches still work.
+        matches = [p for p in persons if all(term in (label(p) + " " + (p.get("date_of_birth") or "")).casefold()
+                                              for term in terms)]
+        if matches:
+            for person in matches[:20]:
+                if st.button(label(person), key="search_"+person["person_id"], use_container_width=True):
+                    navigate("Profile", person["person_id"])
+            if len(matches) > 20:
+                st.caption("Showing the first 20 matches. Refine your search to narrow the list.")
+        else:
+            st.info("No matching person found. You can add them using the button below.")
+    st.divider()
+    a, b, c = st.columns(3)
+    with a:
+        if st.button("➕ Add someone", use_container_width=True, type="primary"):
+            navigate("Add person")
+    with b:
+        if st.button("✏️ Add information", use_container_width=True):
+            navigate("Edit person")
+    with c:
+        if st.button("📖 Share a memory", use_container_width=True):
+            navigate("Stories")
+    st.divider()
+    try:
+        story_count = len(rows("stories", "story_id"))
+        country_codes = country_summary(persons)
+        a, b, c = st.columns(3)
+        a.metric("People recorded", len(persons))
+        b.metric("Family stories", story_count)
+        c.metric("Countries represented", len(country_codes))
+        st.caption("Countries represented includes recorded birth, death, burial, residence and partnership locations. "
+                   "Unknown locations are excluded. Counts currently cover up to 1,000 records per table.")
+    except Exception as exc:
+        st.caption(f"Family statistics are temporarily unavailable: {exc}")
+    st.info("Have a correction or a family memory to share? Every contribution helps build a richer family history.")
+
+
+def profile_page(persons, pid):
+    by_id = {p["person_id"]: p for p in persons}
+    p = by_id.get(pid)
+    if not p:
+        st.warning("This profile is unavailable or not in the current results.")
+        if st.button("Return home"):
+            navigate("Home")
+        return
+    if st.button("← Back to home"):
+        navigate("Home")
+    st.title(" ".join(filter(None, [p.get("first_name"), p.get("middle_names"), p.get("last_name")])))
+    st.caption(f"Born: {format_date(p.get('date_of_birth'))} · Died: {format_date(p.get('date_of_death'), 'Not recorded')}")
+    st.caption("This page can be shared with another approved family member using the browser URL. Sign-in is required.")
+    st.subheader("🌳 Family connections")
+    st.caption("A clickable list of immediate family connections. An interactive pedigree is planned for a later version.")
+    try:
+        pc = rows("parent_child")
+        partnerships = rows("partnerships")
+        groups = {
+            "Parents": [r["parent_id"] for r in pc if r["child_id"] == pid],
+            "Children": [r["child_id"] for r in pc if r["parent_id"] == pid],
+            "Partners": [r["person2_id"] if r["person1_id"] == pid else r["person1_id"]
+                         for r in partnerships if pid in (r["person1_id"], r["person2_id"])],
+        }
+        # Birth dates remain ISO in the database: ISO string sorting is chronological.
+        # Missing dates come last. Names give a stable tie-breaker for equal dates.
+        groups["Children"] = sorted(groups["Children"], key=lambda child_id: (
+            by_id.get(child_id, {}).get("date_of_birth") or "9999-12-31",
+            (by_id.get(child_id, {}).get("last_name") or "").casefold(),
+            (by_id.get(child_id, {}).get("first_name") or "").casefold(),
+            child_id,
+        ))
+        for group, ids in groups.items():
+            st.markdown(f"**{group}**")
+            if not ids:
+                st.caption("None recorded")
+            for idx, related_id in enumerate(ids):
+                relative = by_id.get(related_id)
+                if relative and st.button(label(relative), key=f"profile_{pid}_{group}_{idx}_{related_id}"):
+                    navigate("Profile", related_id)
+    except Exception as exc:
+        st.error(f"Could not load family connections: {exc}")
+    st.divider()
+    st.subheader("👤 About this person")
+    facts = [
+        ("Full name", " ".join(filter(None, [p.get("first_name"), p.get("middle_names"), p.get("last_name")]))),
+        ("Birth surname", p.get("birth_surname")), ("Born", format_date(p.get("date_of_birth"))),
+        ("Birthplace", p.get("place_of_birth")), ("Birth region", p.get("birth_region")),
+        ("Birth country", p.get("birth_country_code")), ("Died", format_date(p.get("date_of_death"), "Not recorded")),
+        ("Place of death", p.get("place_of_death")), ("Burial place", p.get("burial_place")),
+        ("Occupation", p.get("occupation")), ("Places lived", p.get("places_lived")),
+    ]
+    for field, value in facts:
+        if value:
+            st.write(f"**{field}:** {value}")
+    if p.get("biography"):
+        st.subheader("Biography")
+        st.write(p["biography"])
+    if p.get("notes"):
+        with st.expander("Additional notes"):
+            st.write(p["notes"])
+    try:
+        residence_records = [r for r in rows("residences") if r["person_id"] == pid]
+        if residence_records:
+            st.subheader("🏡 Places lived")
+            for r in residence_records:
+                where = ", ".join(x for x in [r.get("place_name"), r.get("region"), r.get("country_code")] if x)
+                st.write(f"{where} · {format_date(r.get('start_date'), '?')} to {format_date(r.get('end_date'), '?')}")
+    except Exception as exc:
+        st.caption(f"Residence information unavailable: {exc}")
+    st.divider()
+    st.subheader("📖 Stories and memories")
+    try:
+        linked_ids = {r["story_id"] for r in rows("story_people") if r["person_id"] == pid}
+        stories = [r for r in rows("stories") if r["person_id"] == pid or r["story_id"] in linked_ids]
+        if not stories:
+            st.caption("No stories recorded yet.")
+        for story in sorted(stories, key=lambda r: r.get("created_at") or "", reverse=True):
+            with st.expander(story.get("title") or "Untitled story"):
+                st.write(story["story"])
+    except Exception as exc:
+        st.error(f"Could not load stories: {exc}")
+    st.divider()
+    a, b = st.columns(2)
+    with a:
+        if st.button("✏️ Edit personal information", use_container_width=True):
+            st.session_state.edit_pid = pid
+            navigate("Edit person")
+    with b:
+        if st.button("📖 Add a story", use_container_width=True):
+            st.session_state.story_main = pid
+            navigate("Stories")
+
+
+def sidebar_changed():
+    if st.session_state.nav_widget != "Profile":
+        st.query_params.clear()
+        st.session_state.last_profile_param = None
+
+
 def main():
     if not authenticated():
         login()
         return
+    pages = ["Home", "Profile", "Add person", "Edit person", "Relationships", "Stories", "Residences", "Export", "People"]
+    requested = st.query_params.get("person")
+    if requested and requested != st.session_state.get("last_profile_param"):
+        st.session_state.profile_id = requested
+        st.session_state.pending_page = "Profile"
+    st.session_state.last_profile_param = requested
+    if "pending_page" in st.session_state:
+        st.session_state.nav_widget = st.session_state.pop("pending_page")
+    if "nav_widget" not in st.session_state:
+        st.session_state.nav_widget = "Home"
     st.sidebar.title("🌳 Family Tree")
-    page = st.sidebar.radio("Navigation", ["People", "Add person", "Edit person", "Relationships", "Stories", "Residences", "Export"])
+    page = st.sidebar.radio("Navigation", pages, key="nav_widget", on_change=sidebar_changed)
     st.sidebar.divider()
     if st.sidebar.button("Sign out"):
         logout()
@@ -586,7 +780,15 @@ def main():
     except Exception as exc:
         st.error(f"Could not load data: {exc}")
         return
-    if page == "People":
+    if page == "Home":
+        home_page(persons)
+    elif page == "Profile":
+        profile_id = st.session_state.get("profile_id")
+        if profile_id:
+            profile_page(persons, profile_id)
+        else:
+            st.info("Find a person on the home page to open their profile.")
+    elif page == "People":
         people_page(persons)
     elif page == "Add person":
         add_person(persons, country_list)
