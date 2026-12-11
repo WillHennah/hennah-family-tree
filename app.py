@@ -1,4 +1,4 @@
-"""Family Tree v2.5.1: Streamlit + Supabase. Run: streamlit run app.py"""
+"""Family Tree v2.5.2: Streamlit + Supabase. Run: streamlit run app.py"""
 from datetime import date
 from io import BytesIO
 import json
@@ -23,8 +23,43 @@ def db():
     return st.session_state.db
 
 
+# Stable ordering is essential when requesting successive pages.
+# story_people has a composite primary key; all other tables have one UUID key.
+TABLE_ORDER = {
+    "people": ("person_id",),
+    "parent_child": ("relationship_id",),
+    "partnerships": ("partnership_id",),
+    "stories": ("story_id",),
+    "story_people": ("story_id", "person_id"),
+    "residences": ("residence_id",),
+    "countries": ("country_code",),
+}
+
+
 def rows(table, columns="*", limit=1000):
-    return db().table(table).select(columns).limit(limit).execute().data or []
+    """Retrieve every accessible record in deterministic batches.
+
+    The legacy 'limit' parameter is retained for existing calls, but now acts
+    as a batch-size hint, NOT a total-row limit. Each request fetches at most
+    500 records, safely below the default Supabase API cap of 1,000.
+
+    If any page fails, the exception propagates instead of returning an
+    incomplete result that might be mistaken for a full export.
+    """
+    if table not in TABLE_ORDER:
+        raise ValueError(f"Unknown table for pagination: {table}")
+    page_size = min(max(int(limit), 1), 500)
+    all_rows = []
+    start = 0
+    while True:
+        query = db().table(table).select(columns)
+        for key in TABLE_ORDER[table]:
+            query = query.order(key)
+        batch = query.range(start, start + page_size - 1).execute().data or []
+        all_rows.extend(batch)
+        if len(batch) < page_size:
+            return all_rows
+        start += page_size
 
 
 def people():
@@ -178,7 +213,7 @@ def password_help():
                  "self-service password resets can be enabled safely.")
 
 def login():
-    st.title("🌳 Family Tree")
+    st.title("The Hennah Family Tree")
     st.write("Explore and preserve our family history. Sign in to browse or contribute.")
     message = st.session_state.pop("auth_message", None)
     if message:
@@ -287,8 +322,8 @@ def new_family_links(persons, prefix):
 
 
 def add_person(persons, country_list):
-    st.header("➕ Add a person")
-    st.caption("Only first name, last name and date of birth are required.")
+    st.header("Add a person")
+    st.caption("Only first name, last name and date of birth are required sections.")
     with st.form("add_person"):
         p = person_fields("new_", country_list)
         links = new_family_links(persons, "new_")
@@ -379,7 +414,7 @@ def people_page(persons):
             hide_index=True, width='stretch')
     else:
         st.info("No matching people.")
-    st.caption("Initial view includes up to 1,000 people.")
+    st.caption("Search covers all people currently available in the database.")
 
 
 def parent_editor(persons):
@@ -532,7 +567,7 @@ def partnership_editor(persons, country_list):
 
 
 def relationships(persons, country_list):
-    st.header("🌳 Relationships")
+    st.header("Relationships")
     if len(persons) < 2:
         st.info("Add at least two people first.")
         return
@@ -671,7 +706,7 @@ def export_page():
         for table, records in data.items():
             st.download_button(f"Download {table} CSV", pd.DataFrame(records).to_csv(index=False).encode("utf-8-sig"),
                                file_name=f"{table}.csv", mime="text/csv")
-        st.caption("Up to 1,000 rows per table. This is not a complete backup if a table exceeds that limit.")
+        st.caption("Exports include all records retrieved from each table. Keep downloaded family data private.")
     except Exception as exc:
         st.error(f"Could not prepare exports: {exc}")
 
@@ -703,9 +738,10 @@ def country_summary(persons):
 
 
 def home_page(persons):
-    st.title("🌳 Our Family History")
+    st.title("The Hennah Family History")
     st.write("Discover the people, connections and memories that make up our family story. "
-             "Search for a relative or share what you know to help preserve our history for future generations.")
+             "Search for a relative or share what you know to help preserve our history for future generations. "
+             "\nWhile this started with the Hennah family, feel free to add people down any ancestral line")
     st.subheader("🔎 Find a family member")
     search = st.text_input("Search by name, birth date or birthplace", placeholder="e.g. Hennah, Burgess, 1920…", key="home_search")
     if search.strip():
@@ -741,7 +777,7 @@ def home_page(persons):
         b.metric("Family stories", story_count)
         c.metric("Countries represented", len(country_codes))
         st.caption("Countries represented includes recorded birth, death, burial, residence and partnership locations. "
-                   "Unknown locations are excluded. Counts currently cover up to 1,000 records per table.")
+                   "Unknown locations are excluded.")
     except Exception as exc:
         st.caption(f"Family statistics are temporarily unavailable: {exc}")
     st.info("Have a correction or a family memory to share? Every contribution helps build a richer family history.")
