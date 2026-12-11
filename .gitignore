@@ -2,9 +2,9 @@
 
 .venv/
 
-# Data
+# Local testing
 
-data/
+archive/
 .streamlit/
 .streamlit/secrets.toml
 

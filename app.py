@@ -1,4 +1,4 @@
-"""Family Tree v2.4.4: Streamlit + Supabase. Run: streamlit run app.py"""
+"""Family Tree v2.5.1: Streamlit + Supabase. Run: streamlit run app.py"""
 from datetime import date
 from io import BytesIO
 import json
@@ -90,9 +90,99 @@ def authenticated():
         return False
 
 
+
+
+def handle_auth_callback():
+    """Handle Supabase token-hash invitation/recovery URLs, if configured.
+
+    The default Supabase ConfirmationURL typically redirects with a URL fragment.
+    Streamlit cannot read that fragment, so it is NOT supported by this handler.
+    """
+    params = st.query_params
+    token_hash = params.get("token_hash")
+    kind = params.get("type")
+    if not token_hash:
+        return
+    # Immediately remove the one-time token from the visible URL.
+    st.query_params.clear()
+    if kind not in ("invite", "recovery"):
+        st.session_state.auth_message = "Unsupported or invalid authentication link."
+        return
+    try:
+        result = db().auth.verify_otp({"token_hash": token_hash, "type": kind})
+        if result.user and result.session:
+            st.session_state.password_setup = kind
+            st.session_state.auth_message = None
+        else:
+            st.session_state.auth_message = "The link could not be verified. Request a new invitation or reset."
+    except Exception:
+        # Avoid displaying potentially sensitive token-bearing errors.
+        st.session_state.auth_message = "This authentication link is invalid or expired. Request a new one."
+
+
+def password_setup_screen():
+    """Prompt immediately after a verified invitation or recovery callback."""
+    mode = st.session_state.get("password_setup")
+    st.title("🌳 Family Tree")
+    st.subheader("Set your password" if mode == "invite" else "Choose a new password")
+    with st.form("password_setup_form"):
+        new = st.text_input("New password", type="password")
+        confirm = st.text_input("Confirm new password", type="password")
+        submitted = st.form_submit_button("Save password", type="primary")
+    if submitted:
+        if len(new) < 12:
+            st.error("Use at least 12 characters.")
+        elif new != confirm:
+            st.error("The passwords do not match.")
+        else:
+            try:
+                db().auth.update_user({"password": new})
+                st.session_state.pop("password_setup", None)
+                st.session_state.auth_message = "Your password has been saved. Welcome!"
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not update password: {exc}")
+
+
+def account_page():
+    st.header("🔐 Account")
+    try:
+        user = db().auth.get_user().user
+        st.write(f"Signed in as **{user.email}**")
+    except Exception:
+        st.warning("Your session has expired. Please sign in again.")
+        return
+    st.subheader("Change password")
+    st.caption("For beta accounts, change the temporary password after your first login.")
+    with st.form("change_password_form"):
+        new = st.text_input("New password", type="password")
+        confirm = st.text_input("Confirm new password", type="password")
+        submit = st.form_submit_button("Update password")
+    if submit:
+        if len(new) < 12:
+            st.error("Use at least 12 characters.")
+        elif new != confirm:
+            st.error("Passwords do not match.")
+        else:
+            try:
+                db().auth.update_user({"password": new})
+                st.success("Password updated successfully.")
+            except Exception as exc:
+                st.error(f"Password update failed: {exc}")
+
+
+def password_help():
+    with st.expander("Forgot your password?"):
+        st.write("For this initial beta, contact the family-tree administrator to reset your account. "
+                 "The default Supabase recovery link requires additional callback handling before "
+                 "self-service password resets can be enabled safely.")
+
 def login():
     st.title("🌳 Family Tree")
     st.write("Explore and preserve our family history. Sign in to browse or contribute.")
+    message = st.session_state.pop("auth_message", None)
+    if message:
+        st.info(message)
     with st.form("login"):
         email = st.text_input("Email")
         password = st.text_input("Password", type="password")
@@ -103,6 +193,7 @@ def login():
             st.rerun()
         except Exception as exc:
             st.error(f"Sign in failed: {exc}")
+    password_help()
 
 
 def logout():
@@ -904,10 +995,17 @@ def sidebar_changed():
 
 
 def main():
+    handle_auth_callback()
+    if st.session_state.get("password_setup"):
+        password_setup_screen()
+        return
     if not authenticated():
         login()
         return
-    pages = ["Home", "Profile", "Add person", "Edit person", "Relationships", "Stories", "Residences", "Export", "People"]
+    message = st.session_state.pop("auth_message", None)
+    if message:
+        st.success(message)
+    pages = ["Home", "Profile", "Add person", "Edit person", "Relationships", "Stories", "Residences", "Export", "People", "Account"]
     requested = st.query_params.get("person")
     if requested:
         if requested != st.session_state.get("profile_id"):
@@ -951,6 +1049,8 @@ def main():
         stories_page(persons)
     elif page == "Residences":
         residences_page(persons, country_list)
+    elif page == "Account":
+        account_page()
     else:
         export_page()
 
